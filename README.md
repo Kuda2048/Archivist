@@ -1,6 +1,6 @@
 # Archivist
 
-> **Your AI conversation history, readable and searchable on your own device.**
+> **The nth AI Conversation Reader, On-Device and actually bearable!**
 
 **Archivist** is an open-source, local-first Android app — currently shown on-device as **Archive Reader** — for reading and managing AI chat exports.
 
