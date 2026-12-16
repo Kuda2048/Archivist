@@ -96,7 +96,7 @@ Imported conversations are parsed, indexed, and stored locally. The Android app 
 
 ### Rolling APK
 
-Code pushes to `main` build the rolling debug APK. Maintainers must set the GitHub Actions secret `ARCHIVIST_DEBUG_KEYSTORE_BASE64` to the base64 contents of a persistent Android debug keystore with the standard debug alias and passwords. Reuse the previous signing key for in-place updates. If the previous key is unavailable, keep the original conversation exports before uninstalling an older build. Uninstalling removes its local library.
+Successful builds on code pushes to `main` automatically publish [archivist-debug.apk](https://github.com/Kuda2048/Archivist/releases/download/latest-debug/archivist-debug.apk). By default, GitHub Actions uses the runner’s debug key, which can change between builds. For consistent signing, maintainers can set the optional GitHub Actions secret `ARCHIVIST_DEBUG_KEYSTORE_BASE64` to the base64 contents of a persistent Android debug keystore with the standard debug alias and passwords. Reuse the previous signing key for in-place updates. If the previous key is unavailable, keep the original conversation exports before uninstalling an older build. Uninstalling removes its local library.
 
 The easiest way to install it:
 

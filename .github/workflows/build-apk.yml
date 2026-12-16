@@ -44,19 +44,17 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Restore persistent rolling APK signing key
-        id: signing
         env:
           KEYSTORE: ${{ secrets.ARCHIVIST_DEBUG_KEYSTORE_BASE64 }}
         run: |
           if [ -z "$KEYSTORE" ]; then
-            echo "::warning::Rolling APK publication skipped. Set ARCHIVIST_DEBUG_KEYSTORE_BASE64 to enable updates."
+            echo "Using the runner’s default Android debug key."
             exit 0
           fi
           umask 077
           mkdir -p "$HOME/.android"
           printf '%s' "$KEYSTORE" | base64 --decode > "$HOME/.android/debug.keystore"
           keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey
-          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Build debug APK
         run: ./gradlew assembleDebug
@@ -71,11 +69,9 @@ jobs:
       # Also publish the raw .apk on a rolling "latest-debug" release so it
       # can be downloaded directly on a phone — no zip wrapper, no login.
       - name: Prepare release APK
-        if: steps.signing.outputs.ready == 'true'
         run: cp android/app/build/outputs/apk/debug/app-debug.apk archivist-debug.apk
 
       - name: Publish latest-debug release
-        if: steps.signing.outputs.ready == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-debug
