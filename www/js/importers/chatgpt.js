@@ -80,6 +80,15 @@ window.ARImporters.chatgpt = (function () {
                 msg.parent_id = keep.has(p) ? p : null;
             }
 
+            // The active path can point to an older edit or a hidden tool node.
+            const path = new Set();
+            let cursor = conv.current_node;
+            while (cursor && mapping[cursor] && !path.has(cursor)) {
+                path.add(cursor);
+                if (keep.has(cursor)) keep.get(cursor).selected = true;
+                cursor = mapping[cursor].parent;
+            }
+
             const toMs = t => (typeof t === 'number' ? Math.round(t * 1000) : null);
             return {
                 id: conv.conversation_id || conv.id || ('chatgpt-conv-' + ci),

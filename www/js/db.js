@@ -45,24 +45,40 @@ window.ARDB = (function () {
                 if (!/already exists/i.test(String(err && err.message || err))) throw err;
             }
             await plugin.open(db);
-            // Fresh installs get the current (3-column) FTS schema straight
-            // away; existing installs keep whatever they have here and are
-            // fixed up by migrate() below.
+            const hadIndex = (await query(
+                "SELECT name FROM sqlite_master WHERE name = 'messages_fts'")).length > 0;
+            const messageSchema = `(
+                id TEXT, conversation_id TEXT, parent_id TEXT,
+                role TEXT, text TEXT, blocks TEXT, attachments TEXT,
+                created_at INTEGER, ord INTEGER, selected INTEGER DEFAULT 0,
+                PRIMARY KEY (conversation_id, id) )`;
             await plugin.execute({
                 ...db, transaction: false, statements: `
                 CREATE TABLE IF NOT EXISTS conversations (
                     id TEXT PRIMARY KEY, provider TEXT, title TEXT,
                     created_at INTEGER, updated_at INTEGER,
                     msg_count INTEGER, edit_count INTEGER );
-                CREATE TABLE IF NOT EXISTS messages (
-                    id TEXT PRIMARY KEY, conversation_id TEXT, parent_id TEXT,
-                    role TEXT, text TEXT, blocks TEXT, attachments TEXT,
-                    created_at INTEGER, ord INTEGER );
+                CREATE TABLE IF NOT EXISTS messages ${messageSchema};
                 CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id);
-                CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
-                    USING fts5(text, conversation_id UNINDEXED, message_id UNINDEXED);`
+                CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);`
             });
+            const columns = await query('PRAGMA table_info(messages)');
+            const legacy = !columns.some(column => column.name === 'selected');
+            if (legacy || !hadIndex || !(await ftsHasMessageId())) {
+                // Leave a durable rebuild marker before changing either table.
+                await plugin.execute({ ...db, transaction: false, statements: 'PRAGMA user_version = 0;' });
+            }
+            if (legacy) {
+                await plugin.execute({ ...db, transaction: true, statements: `
+                    CREATE TABLE messages_new ${messageSchema};
+                    INSERT INTO messages_new
+                        (id, conversation_id, parent_id, role, text, blocks, attachments, created_at, ord)
+                        SELECT id, conversation_id, parent_id, role, text, blocks, attachments, created_at, ord
+                        FROM messages;
+                    DROP TABLE messages;
+                    ALTER TABLE messages_new RENAME TO messages;
+                    CREATE INDEX idx_msg_conv ON messages(conversation_id);` });
+            }
             await migrate(onProgress);
         }
 
@@ -156,11 +172,6 @@ window.ARDB = (function () {
             for (const c of convs) {
                 const { editCount } = window.ARTree.buildThread(c.messages);
 
-                // Deletes go first and the conversation row LAST: if the
-                // import dies partway, no half-imported conversation is
-                // visible, and orphan message rows are swept by the deletes
-                // on the next import of the same conversation.
-                // Re-importing the same export is common — replace cleanly.
                 const stmts = [
                     { statement: 'DELETE FROM messages WHERE conversation_id = ?',
                       values: [c.id] },
@@ -170,12 +181,12 @@ window.ARDB = (function () {
                 for (const m of c.messages) {
                     stmts.push({
                         statement: `INSERT OR REPLACE INTO messages
-                            (id, conversation_id, parent_id, role, text, blocks, attachments, created_at, ord)
-                            VALUES (?,?,?,?,?,?,?,?,?)`,
+                            (id, conversation_id, parent_id, role, text, blocks, attachments, created_at, ord, selected)
+                            VALUES (?,?,?,?,?,?,?,?,?,?)`,
                         values: [m.id, c.id, m.parent_id, m.role, m.text || '',
                                  m.blocks ? JSON.stringify(m.blocks) : null,
                                  m.attachments ? JSON.stringify(m.attachments) : null,
-                                 m.created_at, m.ord]
+                                 m.created_at, m.ord, m.selected ? 1 : 0]
                     });
                     if (m.text) {
                         stmts.push({
@@ -192,10 +203,18 @@ window.ARDB = (function () {
                              c.messages.length, editCount]
                 });
 
-                for (let i = 0; i < stmts.length; i += CHUNK) {
-                    await plugin.executeSet({
-                        ...db, set: stmts.slice(i, i + CHUNK), transaction: true
-                    });
+                // Limit bridge payloads while committing the entire replacement together.
+                await plugin.beginTransaction(db);
+                try {
+                    for (let i = 0; i < stmts.length; i += CHUNK) {
+                        await plugin.executeSet({
+                            ...db, set: stmts.slice(i, i + CHUNK), transaction: false
+                        });
+                    }
+                    await plugin.commitTransaction(db);
+                } catch (error) {
+                    await plugin.rollbackTransaction(db);
+                    throw error;
                 }
                 added++;
                 if (onProgress) onProgress(added, convs.length);
@@ -203,10 +222,33 @@ window.ARDB = (function () {
             return { added };
         }
 
-        async function listConversations() {
-            return query(
-                `SELECT id, provider, title, updated_at, msg_count, edit_count
-                 FROM conversations ORDER BY updated_at DESC`);
+        async function listConversations(filters = {}, title = '') {
+            const conditions = [];
+            const values = [];
+            if (title) {
+                conditions.push("c.title LIKE ? ESCAPE '\\'");
+                values.push('%' + title.replace(/[\\%_]/g, ch => '\\' + ch) + '%');
+            }
+            if (filters.provider) {
+                conditions.push('c.provider = ?');
+                values.push(filters.provider);
+            }
+            const messageConditions = ['m.conversation_id = c.id'];
+            if (filters.sender) {
+                messageConditions.push('m.role = ?');
+                values.push(filters.sender);
+            }
+            if (filters.since != null) {
+                messageConditions.push('m.created_at >= ?');
+                values.push(filters.since);
+            }
+            if (messageConditions.length > 1) {
+                conditions.push('EXISTS (SELECT 1 FROM messages m WHERE ' +
+                    messageConditions.join(' AND ') + ')');
+            }
+            const where = conditions.length ? 'WHERE ' + conditions.join(' AND ') : '';
+            return query(`SELECT id, provider, title, updated_at, msg_count, edit_count
+                FROM conversations c ${where} ORDER BY updated_at DESC`, values);
         }
 
         // Turn free text into a safe FTS5 prefix query: each word → "word"*
@@ -280,7 +322,7 @@ window.ARDB = (function () {
                         m.role, m.created_at, h.snippet, h.rk AS rank
                  FROM hits h
                  JOIN conversations c ON c.id = h.conversation_id
-                 JOIN messages m ON m.id = h.message_id
+                 JOIN messages m ON m.id = h.message_id AND m.conversation_id = h.conversation_id
                  ${where}
                  ORDER BY c.updated_at DESC, h.conversation_id, h.rk`,
                 vals);
@@ -298,7 +340,7 @@ window.ARDB = (function () {
 
         async function clearAll() {
             await plugin.execute({
-                ...db, transaction: false,
+                ...db, transaction: true,
                 statements: 'DELETE FROM messages; DELETE FROM messages_fts; DELETE FROM conversations;'
             });
         }
@@ -351,8 +393,16 @@ window.ARDB = (function () {
             return { added: list.length };
         }
 
-        async function listConversations() {
-            return [...convs.values()].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+        async function listConversations(filters = {}, title = '') {
+            const needle = title.toLowerCase();
+            return [...convs.values()].filter(c => {
+                if (filters.provider && c.provider !== filters.provider) return false;
+                if (needle && !c.title.toLowerCase().includes(needle)) return false;
+                if (!filters.sender && filters.since == null) return true;
+                return msgs.get(c.id).some(m =>
+                    (!filters.sender || m.role === filters.sender) &&
+                    (filters.since == null || (m.created_at != null && m.created_at >= filters.since)));
+            }).sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
         }
 
         async function searchConversations(q, deep) {
@@ -408,7 +458,14 @@ window.ARDB = (function () {
         return { native: backend.native };
     }
 
-    const call = name => (...args) => backend[name](...args);
+    // The native bridge shares a connection. Keep other operations outside
+    // an import transaction, including reads and theme writes.
+    let pending = Promise.resolve();
+    const call = name => (...args) => {
+        const result = pending.then(() => backend[name](...args));
+        pending = result.catch(() => {});
+        return result;
+    };
     return {
         init,
         importConversations: call('importConversations'),

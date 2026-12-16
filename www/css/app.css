@@ -45,6 +45,9 @@ h2 { margin: 0.2rem 0 1rem; }
 .upload-zone { background: var(--panel); border: 2px dashed var(--line); padding: 1.5rem; text-align: center; border-radius: 12px; margin-bottom: 1.2rem; }
 .upload-zone p { color: var(--muted); font-size: 0.9rem; margin: 10px 0 0; }
 input[type="file"] { display: none; }
+.btn, .chat-item, .result-line, .result-more { font: inherit; border: none; background: transparent; color: inherit; }
+.chat-item, .result-line, .result-more { display: block; text-align: left; width: 100%; }
+.btn:disabled { opacity: 0.6; cursor: wait; }
 .btn { background: var(--accent); color: white; padding: 10px 18px; border-radius: 8px; font-weight: bold; cursor: pointer; display: inline-block; }
 
 .search-box { width: 100%; padding: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; color: var(--text); margin-bottom: 0.6rem; font-size: 1rem; }
@@ -73,7 +76,7 @@ input[type="file"] { display: none; }
 /* Conversation list */
 .chat-item { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 0.9rem 1.1rem; margin-bottom: 0.7rem; cursor: pointer; }
 .chat-item:active { background: var(--panel-hi); }
-.chat-item h3 { margin: 0 0 4px; font-size: 1rem; }
+.chat-title { display: block; font-weight: bold; margin: 0 0 4px; font-size: 1rem; }
 .chat-meta { color: var(--muted); font-size: 0.8rem; display: flex; gap: 10px; flex-wrap: wrap; }
 .badge { background: var(--badge-bg); color: var(--badge-text); border-radius: 999px; padding: 1px 8px; font-size: 0.75rem; }
 .badge.provider-claude  { background: var(--badge-claude-bg); color: var(--badge-claude-text); }

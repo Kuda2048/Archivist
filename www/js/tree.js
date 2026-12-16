@@ -5,7 +5,7 @@
  *
  * Both Claude and ChatGPT store every version of an edited message; the
  * old and new versions share a parent. We rebuild the tree, follow the
- * NEWEST child at each step to get the current conversation, and collect
+ * selected child (or newest by default) at each step to get the current conversation, and collect
  * older siblings (with their whole abandoned branches) as "past edits".
  */
 window.ARTree = (function () {
@@ -15,6 +15,7 @@ window.ARTree = (function () {
     // different scales, and mixing them would make every timestamp-less
     // message sort as oldest regardless of its actual position.
     function cmpMsg(a, b) {
+        if (!!a.selected !== !!b.selected) return a.selected ? 1 : -1;
         if (a.created_at != null && b.created_at != null && a.created_at !== b.created_at)
             return a.created_at - b.created_at;
         return (a.ord || 0) - (b.ord || 0);
@@ -55,21 +56,27 @@ window.ARTree = (function () {
                 .forEach(m => mainNodes.push({ msg: m, pastEdits: [] }));
         }
 
-        const editCount = mainNodes.reduce((n, node) => n + node.pastEdits.length, 0);
+        let editCount = 0;
+        for (const group of children.values()) editCount += group.length - 1;
         return { mainNodes, editCount };
     }
 
-    // An abandoned branch: the old message plus its newest line of descendants.
+    // Keep every fork inside an older version, even for very deep trees.
     function collectBranch(msg, children, visited) {
-        const branch = [msg];
-        visited.add(msg.id);
-        let siblings = children.get(msg.id) || [];
-        while (siblings.length) {
-            const cur = siblings[siblings.length - 1];
-            if (visited.has(cur.id)) break;
-            visited.add(cur.id);
-            branch.push(cur);
-            siblings = children.get(cur.id) || [];
+        const branch = [];
+        const stack = [msg];
+        while (stack.length) {
+            const current = stack.pop();
+            if (visited.has(current.id)) continue;
+            visited.add(current.id);
+            branch.push(current);
+            const descendants = children.get(current.id) || [];
+            for (let i = descendants.length - 1; i >= 0; i--) {
+                const child = descendants[i];
+                stack.push(descendants.length === 1 ? child : {
+                    ...child, fork: { version: i + 1, total: descendants.length, parent: branch.length }
+                });
+            }
         }
         return branch;
     }

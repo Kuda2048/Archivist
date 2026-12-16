@@ -14,11 +14,23 @@
     window.addEventListener('DOMContentLoaded', async () => {
         // The very first launch after the message_id upgrade reindexes the FTS
         // table; surface that instead of a frozen splash on a big library.
+        try {
+            await initialize();
+            $('importBtn').disabled = false;
+        } catch (error) {
+            console.error(error);
+            $('file-status').innerText = 'Could not open the library. Restart the app to retry.';
+        }
+    });
+
+    async function initialize() {
         const { native } = await ARDB.init((done, total) => {
             if (total) $('file-status').innerText =
                 'Upgrading search index… ' + done + ' / ' + total;
         });
-        if (!native) {
+        if (native) {
+            $('file-status').innerText = 'Pick the conversations.json from a Claude or ChatGPT data export. Everything stays on your device.';
+        } else {
             $('file-status').innerText =
                 'Browser preview mode: imports live in memory and vanish on refresh. ' +
                 'On the Android app they persist in a local database.';
@@ -26,7 +38,7 @@
         applyTheme(await ARDB.getSetting('theme') || 'system'); // reconcile from DB
         await refresh();
         if (metaById.size) showLibraryUi();
-    });
+    }
 
     /* ---------------- theme ---------------- */
     const THEME_ORDER = ['system', 'light', 'dark'];
@@ -72,9 +84,11 @@
     }
 
     /* ---------------- import ---------------- */
+    $('importBtn').onclick = () => $('fileInput').click();
     $('fileInput').addEventListener('change', async e => {
         const files = [...e.target.files];
         if (!files.length) return;
+        $('importBtn').disabled = $('clearBtn').disabled = true;
         let totalConvs = 0, failed = [];
 
         for (const file of files) {
@@ -105,6 +119,7 @@
                       '. Expected conversations.json from a Claude or ChatGPT export.';
         }
         $('file-status').innerText = status.trim() || 'Nothing imported.';
+        $('importBtn').disabled = $('clearBtn').disabled = false;
         e.target.value = ''; // allow re-selecting the same file
         await refresh();
         if (metaById.size) showLibraryUi();
@@ -124,21 +139,26 @@
     });
 
     /* ---------------- search dispatch ---------------- */
-    // Three modes:
-    //   • empty query            → browse the conversation list
-    //   • query, bodies off      → title-only search (conversation rows)
-    //   • query, bodies on       → per-message search, grouped by conversation
+    let revision = 0;
     async function refresh() {
+        const request = ++revision;
         const q = ($('search').value || '').trim();
-        const deep = $('searchBodies').checked;
-        if (q && deep) {
-            const hits = await ARDB.searchMessages(q, currentFilters());
-            renderResults(hits, q);
-        } else {
-            const convs = q ? await ARDB.searchConversations(q, false)
-                            : await ARDB.listConversations();
-            renderList(convs, q);
+        const deep = q && $('searchBodies').checked;
+        const filters = currentFilters();
+        const titles = await ARDB.listConversations(filters, q);
+        if (request !== revision) return;
+        if (!deep) return renderList(titles, q);
+
+        const hits = await ARDB.searchMessages(q, filters);
+        if (request !== revision) return;
+        const matched = new Set(hits.map(hit => hit.conversation_id));
+        for (const c of titles) {
+            if (!matched.has(c.id)) {
+                hits.push({ conversation_id: c.id, title: c.title, provider: c.provider,
+                            message_id: '', snippet: 'Title match' });
+            }
         }
+        renderResults(hits, q);
     }
 
     function currentFilters() {
@@ -175,7 +195,7 @@
         list.innerHTML = '';
 
         convList.forEach(c => {
-            const item = document.createElement('div');
+            const item = document.createElement('button');
             item.className = 'chat-item';
             item.onclick = () => {
                 const y = window.scrollY; // restore the scroll spot on the way back
@@ -183,7 +203,7 @@
                 openReader(c.id);
             };
             item.innerHTML =
-                '<h3>' + escapeHtml(c.title) + '</h3>' +
+                '<span class="chat-title">' + escapeHtml(c.title) + '</span>' +
                 '<div class="chat-meta">' +
                     providerBadge(c.provider) +
                     (c.updated_at ? '<span>🗓 ' + new Date(c.updated_at).toLocaleDateString() + '</span>' : '') +
@@ -234,16 +254,16 @@
                        '<span class="count">' + g.hits.length + ' hit' +
                        (g.hits.length === 1 ? '' : 's') + '</span></div>';
             html += g.hits.slice(0, SHOWN).map(h =>
-                '<div class="result-line" data-msg="' + escapeHtml(h.message_id) + '">' +
+                '<button class="result-line" data-msg="' + escapeHtml(h.message_id) + '">' +
                     '<span class="result-meta">' +
-                        (h.role === 'human' ? '👤' : '🤖') +
+                        (h.message_id ? (h.role === 'human' ? '👤' : '🤖') : '') +
                         (h.created_at ? ' ' + new Date(h.created_at).toLocaleDateString() : '') +
                     '</span> ' +
                     '<span class="result-snip">' + snippetHtml(h.snippet) + '</span>' +
-                '</div>').join('');
+                '</button>').join('');
             if (g.hits.length > SHOWN)
-                html += '<div class="result-more" data-msg="' + escapeHtml(g.hits[SHOWN].message_id) + '">' +
-                        '+ ' + (g.hits.length - SHOWN) + ' more…</div>';
+                html += '<button class="result-more" data-msg="' + escapeHtml(g.hits[SHOWN].message_id) + '">' +
+                        '+ ' + (g.hits.length - SHOWN) + ' more…</button>';
             card.innerHTML = html;
 
             card.querySelectorAll('[data-msg]').forEach(el => {
@@ -273,8 +293,11 @@
     // targetMsgId / query are optional: set when opening from a search hit so
     // we can jump to and highlight the match.
     async function openReader(convId, targetMsgId, query) {
+        clearTimeout(searchTimer);
+        const request = ++revision;
         const conv = Object.assign({ id: convId }, metaById.get(convId) || {});
         const messages = await ARDB.getMessages(convId);
+        if (request !== revision) return;
         const { mainNodes } = ARTree.buildThread(messages);
         currentThread = { conv, mainNodes };
 
@@ -301,7 +324,10 @@
                         ' of the next message</summary>';
                 node.pastEdits.forEach((branch, v) => {
                     html += '<div style="margin-top:0.6rem;"><div class="ts">Version ' + (v + 1) + '</div>';
-                    branch.forEach(m => { html += renderMsg(m); });
+                    branch.forEach(m => {
+                        if (m.fork) html += '<div class="ts">' + forkLabel(m.fork) + '</div>';
+                        html += renderMsg(m);
+                    });
                     html += '</div>';
                 });
                 html += '</details>';
@@ -316,6 +342,10 @@
         const terms = queryTerms(query);
         const matches = terms.length ? highlightMatches(view, terms) : [];
         setupMatchNav(matches, targetMsgId, view);
+    }
+
+    function forkLabel(fork) {
+        return 'Reply ' + fork.version + ' of ' + fork.total + ' to message ' + fork.parent + ' in this version';
     }
 
     function renderMsg(msg) {
@@ -416,6 +446,9 @@
             matches.forEach(mk => mk.classList.remove('current'));
             cur = (i + matches.length) % matches.length;
             const mk = matches[cur];
+            for (let parent = mk.parentElement; parent; parent = parent.parentElement) {
+                if (parent.tagName === 'DETAILS') parent.open = true;
+            }
             mk.classList.add('current');
             count.innerText = (cur + 1) + ' of ' + matches.length;
             mk.scrollIntoView({ block: 'center' });
@@ -491,7 +524,8 @@
             } else {
                 text = escapeOutsideFences(m.text);
             }
-            return (m.role === 'human' ? '### 👤 Human' : '### 🤖 Assistant') +
+            const heading = m.fork ? '**' + forkLabel(m.fork) + '**\n\n' : '';
+            return heading + (m.role === 'human' ? '### 👤 Human' : '### 🤖 Assistant') +
                    '\n\n' + text + '\n\n';
         };
 

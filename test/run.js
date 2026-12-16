@@ -165,6 +165,9 @@ function mockPlugin(sql) {
     return {
         async createConnection() {},
         async open() {},
+        async beginTransaction() { sql.exec('BEGIN'); },
+        async commitTransaction() { sql.exec('COMMIT'); },
+        async rollbackTransaction() { sql.exec('ROLLBACK'); },
         async execute({ statements }) { sql.exec(statements); },
         async run({ statement, values }) { sql.prepare(statement).run(...(values || []).map(norm)); },
         async query({ statement, values }) {
@@ -189,6 +192,68 @@ function loadDbBackedBy(sql) {
 
 async function dbTests() {
     if (!DatabaseSync) return;
+
+    // Legacy exports reuse positional message IDs across files.
+    {
+        const sql = new DatabaseSync(':memory:');
+        const { ARImporters } = freshApp();
+        const db = loadDbBackedBy(sql);
+        await db.init();
+        for (const uuid of ['first', 'second']) {
+            const conversations = ARImporters.claude.normalize([{
+                uuid, name: uuid, chat_messages: [{ sender: 'human', text: uuid }]
+            }]);
+            await db.importConversations(conversations);
+            await db.importConversations(conversations);
+        }
+        eq((await db.getMessages('first'))[0]?.text, 'first', 'legacy messages survive another file');
+        eq((await db.searchMessages('second')).length, 1, 'shared IDs do not duplicate hits');
+        eq((await db.listConversations({ provider: 'chatgpt' })).length, 0, 'provider filter when browsing');
+        eq((await db.listConversations({ sender: 'assistant' }, 'first')).length, 0, 'title sender filter');
+        eq((await db.listConversations({}, 'first')).length, 1, 'title-only match');
+
+        // Abort after the first 200 statements, inside the next bridge call.
+        sql.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON messages WHEN NEW.ord = 105
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;`);
+        const replacement = ARImporters.claude.normalize([{
+            uuid: 'first', name: 'replacement',
+            chat_messages: Array.from({ length: 130 }, () => ({ sender: 'human', text: 'newtext' }))
+        }]);
+        let interrupted = false;
+        try { await db.importConversations(replacement); }
+        catch (error) { interrupted = error.message.includes('interrupted'); }
+        ok(interrupted, 'failure injected during second chunk');
+        eq((await db.getMessages('first'))[0]?.text, 'first', 'rollback restores original');
+        eq((await db.searchMessages('newtext')).length, 0, 'rollback removes partial index');
+        sql.exec('DROP TRIGGER interrupt; DROP TABLE messages_fts');
+        await db.init();
+        eq((await db.searchMessages('first')).length, 1, 'rebuild missing index on versioned database');
+        await db.importConversations(replacement);
+        eq((await db.getMessages('first')).length, 130, 'retry commits all chunks');
+    }
+
+    {
+        const sql = new DatabaseSync(':memory:');
+        const { ARImporters, ARTree } = freshApp();
+        const db = loadDbBackedBy(sql);
+        await db.init();
+        const mapping = {};
+        function add(id, parent, time) {
+            mapping[id] = { parent, message: { author: { role: 'assistant' }, create_time: time,
+                content: { content_type: 'text', parts: [id] } } };
+        }
+        add('selected', null, 1);
+        add('newer', null, 2);
+        add('fork1', 'newer', 3);
+        add('fork2', 'newer', 4);
+        mapping.hidden = { parent: 'selected', message: null };
+        await db.importConversations(ARImporters.chatgpt.normalize([{ id: 'g', current_node: 'hidden', mapping }]));
+        const thread = ARTree.buildThread(await db.getMessages('g'));
+        eq(thread.editCount, 2, 'count nested edits');
+        eq(thread.mainNodes[0].msg.id, 'selected', 'selected path survives storage and hidden nodes');
+        eq(thread.mainNodes[0].pastEdits.flat().map(m => m.id).join(), 'newer,fork1,fork2',
+            'reader and export receive nested forks');
+    }
 
     // ---- migration: 2-column FTS install → 3-column, no re-import ----
     {
